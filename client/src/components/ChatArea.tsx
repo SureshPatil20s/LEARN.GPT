@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Message, RagSource } from '@/types';
 import {
@@ -20,6 +20,27 @@ import {
   Eye,
   Image as ImageIcon,
 } from 'lucide-react';
+
+const BACKEND_ORIGIN = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api/v1').replace(/\/api\/v1\/?$/, '');
+
+function resolveBackendUrl(url?: string): string {
+  if (!url) return '';
+  if (url.startsWith('/api/')) {
+    return `${BACKEND_ORIGIN}${url}`;
+  }
+  return url;
+}
+
+function markdownUrlTransform(url: string): string {
+  if (!url) return '';
+  if (url.startsWith('data:image/') || url.startsWith('blob:')) {
+    return url;
+  }
+  if (url.startsWith('/api/')) {
+    return `${BACKEND_ORIGIN}${url}`;
+  }
+  return defaultUrlTransform(url);
+}
 
 let mermaidInitialized = false;
 
@@ -435,22 +456,37 @@ export default function ChatArea({
     hr: (props: any) => (
       <hr className="my-8 border-t-2 border-dashed border-zinc-200 dark:border-zinc-800" {...props} />
     ),
-    a: ({ children, href, ...props }: any) => (
-      <a href={href} target="_blank" rel="noopener noreferrer" className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium" {...props}>
-        {children}
-      </a>
-    ),
-    img: ({ src, alt, ...props }: any) => (
-      <span className="relative my-6 overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-950 shadow-lg group max-w-2xl block">
-        <img
-          src={src}
-          alt={alt || 'LEARN.GPT Visual AI'}
-          className="w-full max-h-[560px] object-contain mx-auto block transition-transform duration-300 group-hover:scale-[1.01]"
-          loading="lazy"
+    a: ({ children, href, ...props }: any) => {
+      const resolvedHref = typeof href === 'string' ? resolveBackendUrl(href) : '';
+      const isDownloadLink = resolvedHref.startsWith('data:image/') || resolvedHref.includes('download=1');
+      return (
+        <a
+          href={resolvedHref || '#'}
+          target={resolvedHref.startsWith('data:image/') ? undefined : '_blank'}
+          rel="noopener noreferrer"
+          download={isDownloadLink ? 'learngpt-image.jpg' : undefined}
+          className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium"
           {...props}
-        />
-      </span>
-    ),
+        >
+          {children}
+        </a>
+      );
+    },
+    img: ({ src, alt, node, ...props }: any) => {
+      const resolvedSrc = typeof src === 'string' ? resolveBackendUrl(src) : '';
+      if (!resolvedSrc) return null;
+      return (
+        <span className="relative my-6 overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-950 shadow-lg group max-w-2xl block">
+          <img
+            src={resolvedSrc}
+            alt={alt || 'LEARN.GPT Visual AI'}
+            className="w-full max-h-[560px] object-contain mx-auto block transition-transform duration-300 group-hover:scale-[1.01]"
+            loading="lazy"
+            {...props}
+          />
+        </span>
+      );
+    },
     code: renderCodeBlock,
   };
 
@@ -561,6 +597,7 @@ export default function ChatArea({
                 <div className="text-sm text-zinc-800 dark:text-zinc-200">
                   <ReactMarkdown
                     remarkPlugins={[remarkGfm]}
+                    urlTransform={markdownUrlTransform}
                     components={markdownComponents}
                   >
                     {sanitizeMarkdownContent(msg.content)}
@@ -677,6 +714,7 @@ export default function ChatArea({
               <div className="text-sm text-zinc-800 dark:text-zinc-200">
                 <ReactMarkdown
                   remarkPlugins={[remarkGfm]}
+                  urlTransform={markdownUrlTransform}
                   components={markdownComponents}
                 >
                   {sanitizeMarkdownContent(streamingContent)}

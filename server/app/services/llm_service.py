@@ -91,12 +91,12 @@ class QuotaCircuitBreaker:
 # ---------------------------------------------------------------------------
 
 IMAGE_INTENT_PATTERN = re.compile(
-    r'(\b(generate|create|make|draw|paint|render|show|give|produce|sketch|illustrate)\b.*?\b(image|picture|photo|photograph|drawing|illustration|sketch|portrait|wallpaper|artwork)\b)'
-    r'|(\b(image|picture|photo|photograph|drawing|illustration|sketch|portrait|wallpaper|artwork)\b.*?\b(of|for|showing|about|depicting)\b)'
-    r'|(/image|/draw|/img|/paint)\b'
+    r'(\b(generate|create|make|draw|paint|render|show|give|produce|sketch|illustrate|design)\b.*?\b(image|picture|photo|photograph|drawing|illustration|sketch|portrait|wallpaper|artwork|poster|logo|banner|scene|visual)\b)'
+    r'|(\b(image|picture|photo|photograph|drawing|illustration|sketch|portrait|wallpaper|artwork|poster)\b\s+(of|for|showing|about|depicting)\b)'
+    r'|^(\s*)(/image|/draw|/img|/paint)\b'
     r'|\b(draw|paint|illustrate|sketch)\s+(a|an|the|me|some)?\s*[a-zA-Z]'
-    r'|\b(generate|create|make|render|draw|paint)\s+(a|an|the|me)?\s*(mountain|cat|dog|landscape|sunset|car|robot|avatar|scenery|ocean|forest|river|skyline|tree|flower|person|bird|fish|building|city|nature|art)\b'
-    r'|\b[a-zA-Z0-9_-]+\s+(image|picture|photo|illustration|drawing)\b',
+    r'|\b(generate|create|make|render)\s+(a|an|the|me\s+a|me\s+an)?\s*(?!code\b|script\b|program\b|function\b|class\b|quiz\b|test\b|plan\b|table\b|list\b|summary\b|essay\b|story\b|poem\b|email\b|letter\b|report\b|query\b|sql\b|json\b|xml\b|html\b|css\b|api\b|app\b|application\b|website\b|webpage\b|password\b|title\b|response\b|explanation\b|question\b|questions\b|example\b|tutorial\b|roadmap\b|schedule\b|resume\b|cv\b|file\b|document\b|pdf\b|presentation\b|account\b|database\b|server\b|endpoint\b|regex\b|algorithm\b|loop\b|array\b|object\b|component\b|hook\b|route\b|pipeline\b|workflow\b|chart\b|graph\b|mermaid\b|flowchart\b)(mountain|cat|dog|horse|tiger|lion|bird|fish|animal|dragon|landscape|sunset|sunrise|car|vehicle|robot|cyborg|avatar|character|warrior|knight|king|queen|kingdom|castle|palace|battle|war|scenery|ocean|beach|forest|jungle|river|waterfall|skyline|city|cyberpunk|futuristic|space|galaxy|planet|astronaut|tree|flower|person|girl|boy|man|woman|building|house|temple|nature|art|monster|creature|sword|island|desert|snow|rain)\b'
+    r'|\b[a-zA-Z0-9_-]+\s+(image|picture|photo|illustration|drawing|wallpaper)\b',
     re.IGNORECASE
 )
 
@@ -134,12 +134,22 @@ def _detect_intent(messages: List[Dict[str, Any]], has_image_data: bool = False)
 def _extract_image_prompt(text: str) -> str:
     """Cleanly strip command prefixes or conversational wrappers, returning the raw prompt."""
     cleaned = re.sub(
-        r'^(can you |please |could you |i want to |i need to )?'
-        r'(/image|/draw|generate( an)? image( of)?|create( an)? image( of)?|generate( a| an)?|create( a| an)?|make( a| an)?|draw( a| an)?( picture of)?|draw me|draw|paint( a)?|illustrate|make( an)? image( of)?|render( an)? image( of)?|show( me)?( an)? image( of)?|picture of|photo of)\s*',
+        r'^(can you |please |could you |would you |i want you to |i want to |i need to )?'
+        r'(/image|/draw|/img|/paint|'
+        r'(generate|create|make|render|produce|design|draw|paint|sketch|illustrate|show(\s+me)?|give(\s+me)?)'
+        r'(\s+(me))?'
+        r'(\s+(a|an|the|some))?'
+        r'(\s+(high[- ]res(olution)?|photorealistic|realistic|detailed|beautiful|cool|nice|4k|8k|hd|ai))?'
+        r'\s+(image|picture|photo|photograph|drawing|illustration|sketch|portrait|wallpaper|artwork|poster|visual)'
+        r'(\s+(of|for|showing|about|depicting))?|'
+        r'(generate|create|make|render|draw|paint|sketch|illustrate)(\s+me)?(\s+(a|an))?|'
+        r'(image|picture|photo|photograph|illustration|drawing)\s+(of|for|showing|about|depicting))\s*',
         '',
         text.strip(),
         flags=re.IGNORECASE
     ).strip()
+    # Strip leftover leading prepositions like "/IMAGE OF MOUNTAIN" -> "MOUNTAIN"
+    cleaned = re.sub(r'^(of|for|about|showing|depicting)\s+', '', cleaned, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r'\s+(image|picture|photo|illustration|drawing)$', '', cleaned, flags=re.IGNORECASE).strip()
     return cleaned if cleaned else text.strip()
 
@@ -221,11 +231,151 @@ async def _generate_hf_image(prompt: str, hf_token: str) -> Optional[str]:
         return None
 
 
+GENERATED_IMAGES_DIR = os.path.join("data", "generated_images")
+FLUX_SPACE_BASE = "https://black-forest-labs-flux-1-schnell.hf.space"
+
+
+def _brand_and_persist_image(
+    raw_image_bytes: bytes,
+    crop_provider_bottom: bool = False,
+) -> Tuple[str, str]:
+    """
+    Takes raw image bytes, optionally crops bottom provider watermark (48px),
+    permanently composites the official LEARN.GPT watermark pill in the bottom-right corner,
+    saves to disk under data/generated_images/<uuid>.jpg, and returns:
+      (public_api_path, data_uri)
+    """
+    import io
+    import uuid
+    from PIL import Image, ImageDraw, ImageFont
+
+    im = Image.open(io.BytesIO(raw_image_bytes)).convert("RGBA")
+    w, h = im.size
+
+    # 1. Physically slice off bottom 48px when image comes from Pollinations
+    if crop_provider_bottom and h > 140:
+        im = im.crop((0, 0, w, h - 48))
+        w, h = im.size
+
+    # 2. Composite the official LEARN.GPT watermark pill in the bottom-right corner
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    badge_w = 168
+    badge_h = 36
+    margin = max(14, int(min(w, h) * 0.018))
+    x1 = w - badge_w - margin
+    y1 = h - badge_h - margin
+    x2 = w - margin
+    y2 = h - margin
+
+    # Sleek dark-slate glassmorphism pill
+    draw.rounded_rectangle(
+        [x1, y1, x2, y2],
+        radius=18,
+        fill=(15, 23, 42, 228),
+        outline=(255, 255, 255, 70),
+        width=1,
+    )
+    # Brand gradient-inspired dual-ring icon
+    draw.rounded_rectangle([x1 + 10, y1 + 8, x1 + 30, y1 + 28], radius=6, fill=(99, 102, 241, 255))
+    draw.line([(x1 + 16, y1 + 13), (x1 + 16, y1 + 23), (x1 + 24, y1 + 23)], fill=(255, 255, 255, 255), width=2)
+    draw.ellipse([x1 + 22, y1 + 12, x1 + 26, y1 + 16], fill=(6, 182, 212, 255))
+
+    try:
+        font = ImageFont.load_default(size=13)
+    except TypeError:
+        font = ImageFont.load_default()
+    draw.text((x1 + 38, y1 + 11), "LEARN.GPT", fill=(255, 255, 255, 255), font=font)
+
+    combined = Image.alpha_composite(im, overlay).convert("RGB")
+    out_buf = io.BytesIO()
+    combined.save(out_buf, format="JPEG", quality=94)
+    final_bytes = out_buf.getvalue()
+
+    os.makedirs(GENERATED_IMAGES_DIR, exist_ok=True)
+    img_filename = f"learngpt_{uuid.uuid4().hex[:16]}.jpg"
+    img_path = os.path.join(GENERATED_IMAGES_DIR, img_filename)
+    with open(img_path, "wb") as f:
+        f.write(final_bytes)
+
+    b64 = base64.b64encode(final_bytes).decode("utf-8")
+    return f"/api/v1/images/{img_filename}", f"data:image/jpeg;base64,{b64}"
+
+
+async def _generate_flux_space_bytes(prompt: str) -> Optional[bytes]:
+    """
+    Zero-key, zero-watermark 1024x1024 FLUX.1-schnell generation via official Gradio Space API.
+    Completes in ~4-7 seconds without IP cooldowns.
+    """
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    }
+    payload = {
+        "data": [prompt, 0, True, 1024, 1024, 4]
+    }
+    try:
+        async with aiohttp.ClientSession(headers=headers) as session:
+            async with session.post(
+                f"{FLUX_SPACE_BASE}/gradio_api/call/infer",
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as call_resp:
+                if call_resp.status != 200:
+                    return None
+                call_data = await call_resp.json()
+                event_id = call_data.get("event_id")
+                if not event_id:
+                    return None
+
+            image_file_url = None
+            async with session.get(
+                f"{FLUX_SPACE_BASE}/gradio_api/call/infer/{event_id}",
+                timeout=aiohttp.ClientTimeout(total=35),
+            ) as sse_resp:
+                if sse_resp.status != 200:
+                    return None
+                sse_text = await sse_resp.text()
+                for line in sse_text.splitlines():
+                    line = line.strip()
+                    if line.startswith("data:"):
+                        raw_json = line[5:].strip()
+                        try:
+                            parsed = json.loads(raw_json)
+                            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                                image_file_url = parsed[0].get("url")
+                                if not image_file_url and parsed[0].get("path"):
+                                    image_file_url = f"{FLUX_SPACE_BASE}/gradio_api/file={parsed[0]['path']}"
+                                if image_file_url:
+                                    break
+                        except Exception:
+                            continue
+
+            if not image_file_url:
+                return None
+
+            async with session.get(
+                image_file_url,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as img_resp:
+                if img_resp.status == 200:
+                    img_bytes = await img_resp.read()
+                    if len(img_bytes) > 2000:
+                        return img_bytes
+    except Exception:
+        return None
+    return None
+
+
 def _pollinations_url(prompt: str, model: Optional[str] = "flux") -> str:
-    """Build a high-res image URL with prompt enhancement and no provider watermark."""
+    """Build a high-res image URL with prompt enhancement."""
     enhanced = prompt
     if not any(k in enhanced.lower() for k in ["photorealistic", "8k", "cinematic", "masterpiece", "detailed"]):
-        enhanced = f"{prompt}, highly detailed, photorealistic, cinematic lighting, 8k resolution, sharp focus, masterpiece"
+        enhanced = f"{prompt}, highly detailed, photorealistic, cinematic lighting, 8k resolution, sharp focus"
+    # Keep URL concise to avoid URL length / gateway issues
+    if len(enhanced) > 280:
+        enhanced = enhanced[:280]
     encoded = urllib.parse.quote(enhanced)
     if model:
         return f"https://image.pollinations.ai/prompt/{encoded}?model={model}&nologo=true"
@@ -235,78 +385,101 @@ def _pollinations_url(prompt: str, model: Optional[str] = "flux") -> str:
 _free_image_url = _pollinations_url
 
 
-async def _generate_branded_image(prompt: str) -> Optional[str]:
-    """
-    Fetches raw generated image, permanently stamps the official LEARN.GPT
-    watermark over the bottom-right corner, and returns a high-res base64 data URI.
-    Completely eliminates third-party watermarks and third-party URLs.
-    """
+async def _fetch_pollinations_bytes(prompt: str) -> Optional[bytes]:
+    """Fetch raw image bytes from Pollinations, respecting brief 402 FREE_LIMIT retry windows."""
     candidate_urls = [
         _pollinations_url(prompt, model="flux"),
-        _pollinations_url(prompt, model="turbo"),
-        f"https://image.pollinations.ai/prompt/{urllib.parse.quote(prompt)}?nologo=true",
-        f"https://image.pollinations.ai/prompt/{urllib.parse.quote(prompt)}",
+        f"https://image.pollinations.ai/prompt/{urllib.parse.quote(prompt[:220])}?nologo=true",
     ]
-
-    for raw_url in candidate_urls:
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(raw_url, timeout=aiohttp.ClientTimeout(total=35)) as resp:
-                    if resp.status == 200:
-                        image_bytes = await resp.read()
-                        if len(image_bytes) < 1000:
-                            continue
-
-                        try:
-                            from PIL import Image, ImageDraw
-                            import io
-
-                            im = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
-                            w, h = im.size
-
-                            # 1. Physically slice off bottom 48px where provider stamps its logo
-                            # (Pollinations stamps its logo in the bottom 30-40px)
-                            if h > 100:
-                                im = im.crop((0, 0, w, h - 48))
-                                w, h = im.size
-
-                            # 2. Composite the official LEARN.GPT watermark pill in the corner
-                            overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-                            draw = ImageDraw.Draw(overlay)
-
-                            badge_w = 170
-                            badge_h = 38
-                            margin = 16
-                            x1 = w - badge_w - margin
-                            y1 = h - badge_h - margin
-                            x2 = w - margin
-                            y2 = h - margin
-
-                            # Sleek dark-slate glassmorphism pill
-                            draw.rounded_rectangle(
-                                [x1, y1, x2, y2],
-                                radius=19,
-                                fill=(15, 23, 42, 230),
-                                outline=(255, 255, 255, 60),
-                                width=1
-                            )
-                            # Accent circle
-                            draw.ellipse([x1 + 14, y1 + 13, x1 + 26, y1 + 25], fill=(99, 102, 241, 255))
-                            # Text
-                            draw.text((x1 + 34, y1 + 11), "LEARN.GPT", fill=(255, 255, 255, 255))
-
-                            combined = Image.alpha_composite(im, overlay).convert("RGB")
-                            out_buf = io.BytesIO()
-                            combined.save(out_buf, format="JPEG", quality=95)
-                            image_bytes = out_buf.getvalue()
-                        except Exception:
-                            pass
-
-                        b64 = base64.b64encode(image_bytes).decode("utf-8")
-                        return f"data:image/jpeg;base64,{b64}"
-        except Exception:
-            continue
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    async with aiohttp.ClientSession(headers=headers) as session:
+        for raw_url in candidate_urls:
+            for attempt in range(2):
+                try:
+                    async with session.get(raw_url, timeout=aiohttp.ClientTimeout(total=35)) as resp:
+                        if resp.status == 200:
+                            image_bytes = await resp.read()
+                            if len(image_bytes) > 2000:
+                                return image_bytes
+                        elif resp.status == 402 and attempt == 0:
+                            # Parse "Retry after Xs" from Pollinations FREE_LIMIT JSON
+                            err_body = await resp.text()
+                            m = re.search(r"Retry after\s+(\d+)s", err_body, re.IGNORECASE)
+                            wait_s = int(m.group(1)) + 1 if m else 0
+                            if 0 < wait_s <= 20:
+                                await asyncio.sleep(wait_s)
+                                continue
+                            break
+                        else:
+                            break
+                except Exception:
+                    break
     return None
+
+
+async def generate_branded_image_asset(
+    prompt: str,
+    gemini_api_key: str = "",
+    hf_token: str = "",
+) -> Optional[Tuple[str, str]]:
+    """
+    Multi-engine image generation pipeline returning (public_image_url, data_uri):
+      1. Google Gemini Image (if configured & has quota)
+      2. HuggingFace Inference FLUX.1-schnell (if HF_TOKEN set)
+      3. FLUX.1-schnell Gradio Space (fast 1024x1024, zero provider watermark, no key)
+      4. Pollinations FLUX/default (with 48px bottom logo crop + smart 402 handling)
+    Every generated image receives the official LEARN.GPT watermark badge and is saved locally.
+    """
+    # 1. Gemini Image
+    if gemini_api_key:
+        data_uri, _ = await _generate_gemini_image(prompt, gemini_api_key)
+        if data_uri and "," in data_uri:
+            try:
+                raw_bytes = base64.b64decode(data_uri.split(",", 1)[1])
+                return _brand_and_persist_image(raw_bytes, crop_provider_bottom=False)
+            except Exception:
+                pass
+
+    # 2. HuggingFace Inference API (with token)
+    if hf_token:
+        data_uri = await _generate_hf_image(prompt, hf_token)
+        if data_uri and "," in data_uri:
+            try:
+                raw_bytes = base64.b64decode(data_uri.split(",", 1)[1])
+                return _brand_and_persist_image(raw_bytes, crop_provider_bottom=False)
+            except Exception:
+                pass
+
+    # 3. Public FLUX.1-schnell Gradio Space (1024x1024, zero watermark, ~5s)
+    flux_bytes = await _generate_flux_space_bytes(prompt)
+    if flux_bytes:
+        try:
+            return _brand_and_persist_image(flux_bytes, crop_provider_bottom=False)
+        except Exception:
+            pass
+
+    # 4. Pollinations fallback (crops bottom 48px to eliminate third-party watermark)
+    poll_bytes = await _fetch_pollinations_bytes(prompt)
+    if poll_bytes:
+        try:
+            return _brand_and_persist_image(poll_bytes, crop_provider_bottom=True)
+        except Exception:
+            pass
+
+    return None
+
+
+async def _generate_branded_image(prompt: str) -> Optional[str]:
+    """Backwards-compatible helper returning base64 data URI."""
+    res = await generate_branded_image_asset(
+        prompt,
+        gemini_api_key=settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", ""),
+        hf_token=getattr(settings, "HF_TOKEN", "") or os.getenv("HF_TOKEN", ""),
+    )
+    return res[1] if res else None
 
 
 generate_branded_image = _generate_branded_image
@@ -750,25 +923,31 @@ class IntelligentRouter:
     # ------------------------------------------------------------------
 
     async def _qwen_enhance_prompt(self, prompt: str) -> str:
-        """Uses Qwen to expand and enhance the image generation prompt with professional lighting and details."""
+        """Uses Qwen/Groq to expand and enhance the image generation prompt with professional lighting and details."""
         try:
             messages = [
                 {
                     "role": "system",
                     "content": (
                         "You are an expert visual prompt engineer for LEARN.GPT. "
-                        "Given a user's image concept, return a refined, highly-detailed prompt covering composition, "
-                        "cinematic lighting, realism, and style. Return ONLY the enhanced prompt string (under 50 words). "
-                        "No quotes, no preamble."
+                        "Given a user's image concept, return a refined, highly-detailed visual prompt covering composition, "
+                        "cinematic lighting, realism, and style. Return ONLY the enhanced prompt string (under 45 words). "
+                        "No quotes, no markdown, no preamble."
                     )
                 },
                 {"role": "user", "content": prompt}
             ]
-            chunks = []
-            async for ch in self._handle_text(messages, temperature=0.6, max_tokens=80):
-                chunks.append(ch)
-            enhanced = "".join(chunks).strip().strip('"\'')
-            return enhanced if len(enhanced) > 10 else prompt
+
+            async def _collect() -> str:
+                chunks = []
+                async for ch in self._handle_text(messages, temperature=0.6, max_tokens=80):
+                    chunks.append(ch)
+                return "".join(chunks).strip().strip('"\'')
+
+            enhanced = await asyncio.wait_for(_collect(), timeout=8.0)
+            if len(enhanced) > 10 and not enhanced.startswith(("[All models", "⚠️")):
+                return enhanced
+            return prompt
         except Exception:
             return prompt
 
@@ -792,47 +971,35 @@ class IntelligentRouter:
 
         yield "🎨 **Generating high-resolution image with LEARN.GPT Visual AI...**\n\n"
 
-        # Tier 1: Primary — Qwen 2.5 prompt enhancement
+        # Enhance prompt via Qwen/Groq (capped at 8s)
         enhanced_prompt = await self._qwen_enhance_prompt(prompt)
 
-        # Tier 2: Gemini Flash Image Generation
-        if self.gemini_api_key:
-            data_uri, err = await _generate_gemini_image(enhanced_prompt, self.gemini_api_key)
-            if data_uri:
-                yield f"### 🖼️ *\"{prompt}\"*\n\n"
-                yield f"![{prompt}]({data_uri})\n\n"
-                yield f"> **Engine:** LEARN.GPT Visual Studio\n"
-                yield f"> **Branding:** Official LEARN.GPT Watermark Verified\n\n"
-                return
+        # Multi-engine branded generation (Gemini -> HF Inference -> FLUX Space -> Pollinations)
+        asset = await generate_branded_image_asset(
+            enhanced_prompt,
+            gemini_api_key=self.gemini_api_key,
+            hf_token=self.hf_token,
+        )
+        if not asset and enhanced_prompt != prompt:
+            asset = await generate_branded_image_asset(
+                prompt,
+                gemini_api_key=self.gemini_api_key,
+                hf_token=self.hf_token,
+            )
 
-        # Tier 3: HuggingFace FLUX.1
-        if self.hf_token:
-            data_uri = await _generate_hf_image(enhanced_prompt, self.hf_token)
-            if data_uri:
-                yield f"### 🖼️ *\"{prompt}\"*\n\n"
-                yield f"![{prompt}]({data_uri})\n\n"
-                yield f"> **Engine:** LEARN.GPT Visual Studio\n"
-                yield f"> **Branding:** Official LEARN.GPT Watermark Verified\n\n"
-                return
-
-        # Tier 4: Free high-resolution generator with custom LEARN.GPT watermark compositing
-        data_uri = await _generate_branded_image(enhanced_prompt)
-        if not data_uri:
-            # Retry with raw prompt if enhanced prompt timed out or hit rate limit
-            data_uri = await _generate_branded_image(prompt)
-
-        if data_uri:
+        if asset:
+            image_path, _ = asset
             yield f"### 🖼️ *\"{prompt}\"*\n\n"
-            yield f"![{prompt}]({data_uri})\n\n"
-            yield f"[📥 Download Full-Resolution Image]({data_uri})\n"
+            yield f"![{prompt}]({image_path})\n\n"
+            yield f"[📥 Download Full-Resolution Image]({image_path}?download=1)\n"
             return
 
-        # Fallback to backend image proxy (which crops bottom and watermarks with LEARN.GPT on the fly)
+        # Fallback to live backend image-proxy endpoint (supported at /api/v1/image-proxy)
         encoded_prompt = urllib.parse.quote(prompt)
-        proxy_url = f"/api/v1/chat/image-proxy?prompt={encoded_prompt}"
+        proxy_url = f"/api/v1/image-proxy?prompt={encoded_prompt}"
         yield f"### 🖼️ *\"{prompt}\"*\n\n"
         yield f"![{prompt}]({proxy_url})\n\n"
-        yield f"[📥 Download Full-Resolution Image]({proxy_url})\n"
+        yield f"[📥 Download Full-Resolution Image]({proxy_url}&download=1)\n"
 
     # ------------------------------------------------------------------
     # DIAGRAM — text explanation + inline diagram image
@@ -861,12 +1028,17 @@ class IntelligentRouter:
         if raw_prompt:
             yield "\n\n---\n*📊 Generating LEARN.GPT visual architecture diagram...*\n\n"
             diagram_prompt = f"Clean technical diagram, flowchart, or architecture illustration of: {raw_prompt}. White background, labeled nodes, professional style."
-            diag_uri = await _generate_branded_image(diagram_prompt)
-            if diag_uri:
-                yield f"![Diagram: {raw_prompt[:60]}]({diag_uri})\n"
+            diag_asset = await generate_branded_image_asset(
+                diagram_prompt,
+                gemini_api_key=self.gemini_api_key,
+                hf_token=self.hf_token,
+            )
+            if diag_asset:
+                diag_path, _ = diag_asset
+                yield f"![Diagram: {raw_prompt[:60]}]({diag_path})\n"
             else:
                 encoded_diag = urllib.parse.quote(diagram_prompt)
-                yield f"![Diagram: {raw_prompt[:60]}](/api/v1/chat/image-proxy?prompt={encoded_diag})\n"
+                yield f"![Diagram: {raw_prompt[:60]}](/api/v1/image-proxy?prompt={encoded_diag})\n"
 
 
 # ---------------------------------------------------------------------------

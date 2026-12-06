@@ -22,6 +22,7 @@ data/users/
 data/documents/*.bin
 data/documents/*.json
 data/conversations/*.db
+data/generated_images/
 experiments/*.json
 
 # Virtual Environment

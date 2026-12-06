@@ -1,10 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File
-from fastapi.responses import StreamingResponse, Response
+from fastapi.responses import StreamingResponse, Response, FileResponse
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from datetime import datetime, timezone
 import json
 import base64
+import os
 
 from server.app.db.session import get_db
 from server.app.models.entities import User, Conversation, Message, ImageGenerationLog, Document, DocumentChunk, Memory
@@ -17,7 +18,7 @@ from server.app.schemas.schemas import (
     MessageFeedback
 )
 from server.app.core.security import get_current_user
-from server.app.services.llm_service import hosted_llm, generate_branded_image
+from server.app.services.llm_service import hosted_llm, generate_branded_image, GENERATED_IMAGES_DIR, _detect_intent
 from server.app.services.rag_service import rag_service
 from server.app.services.web_search import build_web_context
 from server.app.core.config import settings
@@ -491,17 +492,20 @@ async def _handle_message_stream(
     )
 
     llm_messages = [{"role": "system", "content": system_text}]
+    import re as _re
     for m in history[-8:]:  # Sliding window of last 8 turns
         if m.content and m.content.strip():
-            llm_messages.append({"role": m.role, "content": m.content})
+            # Strip any legacy inline base64 data URIs from history to protect LLM context window
+            sanitized_hist = _re.sub(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+", "[generated-image]", m.content)
+            llm_messages.append({"role": m.role, "content": sanitized_hist})
 
     chosen_model = msg_in.model or conv.model or current_user.default_model or settings.DEFAULT_MODEL
 
-    # Enforce Daily Image Generation Rate Limit (Strictly 10 images per user per day)
-    content_lower = msg_in.content.strip().lower()
-    is_image_request = (chosen_model == "flux-image-gen") or content_lower.startswith((
-        "/image", "generate image", "draw ", "create an image", "generate an image"
-    ))
+    # Enforce Daily Image Generation Rate Limit
+    is_image_request = (
+        chosen_model == "flux-image-gen"
+        or _detect_intent([{"role": "user", "content": msg_in.content}], has_image_data=bool(msg_in.image_data)) == "IMAGE_GEN"
+    )
 
     if is_image_request:
         today_start = datetime.combine(datetime.now(timezone.utc).date(), datetime.min.time()).replace(tzinfo=timezone.utc)
@@ -702,18 +706,45 @@ async def upload_document_to_conversation(
     }
 
 
+@router.get("/images/{filename}")
+async def serve_generated_image(
+    filename: str,
+    download: Optional[int] = Query(0, description="Set to 1 to trigger file download"),
+):
+    """Serves locally persisted, LEARN.GPT-branded generated images."""
+    safe_name = os.path.basename(filename)
+    if not safe_name or safe_name != filename or not safe_name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    file_path = os.path.join(GENERATED_IMAGES_DIR, safe_name)
+    if not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    return FileResponse(file_path, media_type="image/jpeg", headers=headers)
+
+
 @router.get("/image-proxy")
-async def get_branded_image_proxy(prompt: str = Query(..., description="Image prompt to generate and brand")):
+@router.get("/chat/image-proxy")
+async def get_branded_image_proxy(
+    prompt: str = Query(..., description="Image prompt to generate and brand"),
+    download: Optional[int] = Query(0, description="Set to 1 to trigger file download"),
+):
     """
-    On-demand image generation and branding endpoint.
-    Fetches raw image, strips any third-party watermark by cropping, stamps LEARN.GPT branding,
-    and returns pure image/jpeg bytes. Zero third-party watermarks ever reach the user.
+    On-demand image generation and branding endpoint (also supports legacy /chat/image-proxy URLs).
+    Fetches raw image, strips any third-party watermark, stamps LEARN.GPT branding,
+    and returns pure image/jpeg bytes.
     """
     data_uri = await generate_branded_image(prompt)
     if data_uri and data_uri.startswith("data:image/jpeg;base64,"):
         b64_payload = data_uri.split(",", 1)[1]
         img_bytes = base64.b64decode(b64_payload)
-        return Response(content=img_bytes, media_type="image/jpeg")
+        headers = {"Cache-Control": "public, max-age=86400"}
+        if download:
+            headers["Content-Disposition"] = 'attachment; filename="learngpt_image.jpg"'
+        return Response(content=img_bytes, media_type="image/jpeg", headers=headers)
 
     # If generation failed or rate-limited, create an elegant branded placeholder
     from PIL import Image, ImageDraw

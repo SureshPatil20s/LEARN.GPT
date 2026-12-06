@@ -68,9 +68,9 @@ class Settings(BaseSettings):
         },
         {
             "id": "flux-image-gen",
-            "name": "🎨 AI Image Generator",
-            "provider": "Gemini / HuggingFace",
-            "description": "Photorealistic image generation with automatic quality fallback"
+            "name": "🎨 LEARN.GPT Visual AI",
+            "provider": "LEARN.GPT Visual Studio",
+            "description": "Photorealistic image and diagram generation powered by LEARN.GPT"
         },
         {
             "id": "gemini-vision",
